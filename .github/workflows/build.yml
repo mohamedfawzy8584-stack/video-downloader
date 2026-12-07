@@ -314,3 +314,167 @@ jobs:
             shots/*.png
             shots/report.txt
             build-x86.log
+
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          if [ -f app-src.tar.gz ]; then
+            tar xzf app-src.tar.gz -C .
+          else
+            base64 -d app-src.b64 > /tmp/project.tar.gz
+            tar xzf /tmp/project.tar.gz -C .
+          fi
+          rm -f app-src.b64 app-src.tar.gz
+          ls -la
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK packages
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1); fi
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          ls "$SDK/platforms"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Remove previous release (re-runs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete v1.0.0 --yes --cleanup-tag || true
+
+      - name: Build release APK
+        run: |
+          set -o pipefail
+          base64 -d signing/release.jks.b64 > signing/release.jks
+          gradle :app:assembleRelease -PabiFilter=arm64-v8a,armeabi-v7a \
+            -x lintVitalRelease -x lintVitalAnalyzeRelease --stacktrace 2>&1 | tee build.log
+
+      - name: Name and hash
+        if: success()
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/munazzil-v1.0.0.apk
+          cd out
+          sha256sum munazzil-v1.0.0.apk > munazzil-v1.0.0.sha256
+          ls -l
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: منزّل v1.0.0
+          body: |
+            تطبيق أندرويد عربي لتنزيل فيديو أو صوت من لينك.
+
+            - يشتغل من غير أي سيرفر: المحرك (yt-dlp + ffmpeg) جوه التطبيق.
+            - يلصق لينك، أو يشارك لينك من تطبيق تاني، أو يقترح لينك موجود في الحافظة.
+            - صيغ الفيديو بالجودة المتاحة (1080p / 720p / 480p) والحجم لو معروف.
+            - صوت M4A أصلي، أو MP3 بجودة 128 / 192 / 320.
+            - بيحفظ في مجلد التحميلات › Munazzil، ويقدر يفتح أو يشارك الملف.
+            - المحتوى المحمي بحقوق (سبوتيفاي / نتفليكس / أنغامي / شاهد) مش مدعوم.
+          files: |
+            out/munazzil-v1.0.0.apk
+            out/munazzil-v1.0.0.sha256
+            icon-512.png
+
+      - name: Attach build log
+        if: always()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          files: build.log
+
+  screenshots:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          if [ -f app-src.tar.gz ]; then
+            tar xzf app-src.tar.gz -C .
+          else
+            base64 -d app-src.b64 > /tmp/project.tar.gz
+            tar xzf /tmp/project.tar.gz -C .
+          fi
+          rm -f app-src.b64 app-src.tar.gz
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK packages
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1); fi
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          ls "$SDK/platforms"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Build x86_64 debug APK for the emulator
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug -PabiFilter=x86_64 -x lintVitalRelease -x lintVitalAnalyzeRelease 2>&1 | tee build-x86.log
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot emulator, install, capture screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: python3 ci/shots.py app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Attach screenshots and report
+        if: always()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          files: |
+            shots/*.png
+            shots/report.txt
+            build-x86.log
